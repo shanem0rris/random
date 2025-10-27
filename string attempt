@@ -1,0 +1,515 @@
+/* DriverLib Includes */
+#include <ti/devices/msp432p4xx/driverlib/driverlib.h>
+
+/* Standard Includes */
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+/* HAL and Application includes */
+#include <Application.h>
+#include <HAL/HAL.h>
+#include <HAL/Timer.h>
+
+// Non-blocking check. Whenever Launchpad S1 is pressed, LED1 turns on.
+static void InitNonBlockingLED() {
+  GPIO_setAsOutputPin(GPIO_PORT_P1, GPIO_PIN0);
+  GPIO_setAsInputPinWithPullUpResistor(GPIO_PORT_P1, GPIO_PIN1);
+}
+
+// Non-blocking check. Whenever Launchpad S1 is pressed, LED1 turns on.
+static void PollNonBlockingLED() {
+  GPIO_setOutputLowOnPin(GPIO_PORT_P1, GPIO_PIN0);
+  if (GPIO_getInputPinValue(GPIO_PORT_P1, GPIO_PIN1) == 0) {
+    GPIO_setOutputHighOnPin(GPIO_PORT_P1, GPIO_PIN0);
+  }
+}
+
+void InitGraphics(Graphics_Context *);
+void InitFonts();
+void Initialize(Graphics_Context *);
+void displayTitle(Graphics_Context* g_sContext, uint8_t menuIndex);
+Graphics_Context g_sContext;
+
+void instructionScreen(Graphics_Context* g_sContext);
+void highScores(Graphics_Context* g_sContext);
+void fallenKingdom(Graphics_Context* g_sContext);
+void ScreenManager_update(HAL* hal_p, Application* app_p);
+
+void gameScreen(Graphics_Context* g_sContext, int TR, int PE, int year);
+void playGame(Graphics_Context* g_sContext, HAL* hal_p, int TR, int PE, int year);
+void raidersAtTheGate(HAL* hal_p);
+void calmPeriod(HAL* hal_p);
+void famine(HAL* hal_p);
+void flood(HAL* hal_p);
+
+/**
+ * The main entry point of your project. The main function should immediately
+ * stop the Watchdog timer, call the Application constructor, and then
+ * repeatedly call the main super-loop function. The Application constructor
+ * should be responsible for initializing all hardware components as well as all
+ * other finite state machines you choose to use in this project.
+ *
+ * THIS FUNCTION IS ALREADY COMPLETE. Unless you want to temporarily experiment
+ * with some behavior of a code snippet you may have, we DO NOT RECOMMEND
+ * modifying this function in any way.
+ */
+
+int main(void) {
+  // Stop Watchdog Timer - THIS SHOULD ALWAYS BE THE FIRST LINE OF YOUR MAIN
+  WDT_A_holdTimer();
+
+  // Initialize the system clock and background hardware timer, used to enable
+  // software timers to time their measurements properly.
+  InitSystemTiming();
+
+  // Initialize the main Application object and HAL object
+  HAL hal = HAL_construct();
+  Application app = Application_construct();
+
+  // Do not remove this line. This is your non-blocking check.
+  InitNonBlockingLED();
+
+  Initialize(&g_sContext);
+  //displayTitle(&g_sContext, menuIndex);
+  //instructionScreen(&g_sContext);
+  //highScores(&g_sContext);
+  //fallenKingdom(&g_sContext);
+
+  // Main super-loop! In a polling architecture, this function should call
+  // your main FSM function over and over.
+  while (true) {
+    // Do not remove this line. This is your non-blocking check.
+    PollNonBlockingLED();
+    HAL_refresh(&hal);
+    Application_loop(&app, &hal);
+  }
+}
+
+/**
+ * A helper function which increments a value with a maximum. If incrementing
+ * the number causes the value to hit its maximum, the number wraps around
+ * to 0.
+ */
+uint32_t CircularIncrement(uint32_t value, uint32_t maximum) {
+  return (value + 1) % maximum;
+}
+
+/**
+ * The main constructor for your application. This function should initialize
+ * each of the FSMs which implement the application logic of your project.
+ *
+ * @return a completely initialized Application object
+ */
+Application Application_construct() {
+  Application app;
+
+  // Initialize local application state variables here!
+  app.baudChoice = BAUD_9600;
+  app.firstCall = true;
+  return app;
+}
+
+/**
+ * The main super-loop function of the application. We place this inside of a
+ * single infinite loop in main. In this way, we can model a polling system of
+ * FSMs. Every cycle of this loop function, we poll each of the FSMs one time,
+ * followed by refreshing all inputs to the system through a convenient
+ * [HAL_refresh()] call.
+ *
+ * @param app_p:  A pointer to the main Application object.
+ * @param hal_p:  A pointer to the main HAL object
+ */
+void Application_loop(Application* app_p, HAL* hal_p) {
+  // Restart/Update communications if either this is the first time the
+  // application is run or if BoosterPack S2 is pressed (which means a new
+  // baudrate is being set up)
+  if (Button_isTapped(&hal_p->launchpadS2) || app_p->firstCall) {
+    Application_updateCommunications(app_p, hal_p);
+  }
+  ScreenManager_update(hal_p, app_p);
+  if (UART_hasChar(&hal_p->uart)) {
+    static uint8_t charCount = 0;
+    // The character received from your serial terminal
+    char rxChar = UART_getChar(&hal_p->uart);
+    // Only send a character if the UART module can send it
+    char txChar = Application_interpretIncomingChar(rxChar);
+
+    if (rxChar == '\r' || rxChar == '\n') {
+        if (UART_canSend(&hal_p->uart)) UART_sendChar(&hal_p->uart, '\r\n');
+        charCount = 0;
+    }
+    else if (txChar != 0 && charCount < 3) {
+        if (UART_canSend(&hal_p->uart)) UART_sendChar(&hal_p->uart, txChar);
+        charCount++;
+    }
+    if (rxChar == 'u' || rxChar == 'l' || rxChar == 'd' || rxChar == 'r') {
+        LED_turnOn(&hal_p->boosterpackBlue);
+    }
+    else {
+        LED_turnOff(&hal_p->boosterpackBlue);
+    }
+  }
+}
+
+/**
+ * Updates which LEDs are lit and what baud rate the UART module communicates
+ * with, based on what the application's baud choice is at the time this
+ * function is called.
+ *
+ * @param app_p:  A pointer to the main Application object.
+ * @param hal_p:  A pointer to the main HAL object
+ */
+void Application_updateCommunications(Application* app_p, HAL* hal_p) {
+  // When this application first loops, the proper LEDs aren't lit. The
+  // firstCall flag is used to ensure that the
+  if (app_p->firstCall) {
+    app_p->firstCall = false;
+  }
+
+  // When BoosterPack S2 is tapped, circularly increment which baud rate is
+  // used.
+  else {
+    uint32_t newBaudNumber =
+        CircularIncrement((uint32_t)app_p->baudChoice, NUM_BAUD_CHOICES);
+    app_p->baudChoice = (UART_Baudrate)newBaudNumber;
+  }
+
+  // Start/update the baud rate according to the one set above.
+  UART_SetBaud_Enable(&hal_p->uart, app_p->baudChoice);
+
+  // Based on the new application choice, turn on the correct LED.
+  // To make your life easier, we recommend turning off all LEDs before
+  // selectively turning back on only the LEDs that need to be relit.
+  // -------------------------------------------------------------------------
+  LED_turnOff(&hal_p->launchpadLED2Red);
+  LED_turnOff(&hal_p->launchpadLED2Green);
+  LED_turnOff(&hal_p->launchpadLED2Blue);
+
+  // TODO: Turn on all appropriate LEDs according to the tasks below.
+  switch (app_p->baudChoice) {
+    // When the baud rate is 9600, turn on Launchpad LED Red
+    case BAUD_9600:
+        LED_turnOn(&hal_p->launchpadLED2Red);
+        LED_turnOff(&hal_p->launchpadLED2Green);
+        LED_turnOff(&hal_p->launchpadLED2Blue);
+      break;
+
+    // TODO: When the baud rate is 19200, turn on Launchpad LED Green
+    case BAUD_19200:
+        LED_turnOff(&hal_p->launchpadLED2Red);
+        LED_turnOn(&hal_p->launchpadLED2Green);
+        LED_turnOff(&hal_p->launchpadLED2Blue);
+      break;
+
+    // TODO: When the baud rate is 38400, turn on Launchpad LED Blue
+    case BAUD_38400:
+        LED_turnOff(&hal_p->launchpadLED2Red);
+        LED_turnOff(&hal_p->launchpadLED2Green);
+        LED_turnOn(&hal_p->launchpadLED2Blue);
+      break;
+
+    // TODO: When the baud rate is 57600, turn on all Launchpad LEDs
+    // (illuminates white)
+    case BAUD_57600:
+      LED_turnOn(&hal_p->launchpadLED2Red);
+      LED_turnOn(&hal_p->launchpadLED2Green);
+      LED_turnOn(&hal_p->launchpadLED2Blue);
+      break;
+
+    // In the default case, this program will do nothing.
+    default:
+      break;
+  }
+}
+
+/**
+ * Interprets a character which was incoming and returns an interpretation of
+ * that character. If the input character is a letter, it return L for Letter,
+ * if a number return N for Number, and if something else, it return O for
+ * Other.
+ *
+ * @param rxChar: Input character
+ * @return :  Output character
+ */
+char Application_interpretIncomingChar(char rxChar) {
+  // The character to return back to sender. By default, we assume the letter
+  // to send back is an 'O' (assume the character is an "other" character)
+
+
+  // Numbers - if the character entered was a number, transfer back an 'N'
+  if (rxChar == 'S' || rxChar == 'P' || rxChar == 'A' ||
+          rxChar == 'I' || rxChar == 'G' ||
+          (rxChar >= '1' && rxChar <= '8') || rxChar == 's' || rxChar == 'p' || rxChar == 'a' ||
+          rxChar == 'i' || rxChar == 'g' || rxChar == '\r' || rxChar == '\n') {
+      return rxChar;
+  }
+  else {
+      return 0;
+  }
+}
+
+// This function initializes the graphics
+void InitGraphics(Graphics_Context *g_sContext_p) {
+
+    Graphics_initContext(g_sContext_p,
+                         &g_sCrystalfontz128x128,
+                         &g_sCrystalfontz128x128_funcs);
+    Graphics_setForegroundColor(g_sContext_p, GRAPHICS_COLOR_WHITE);
+    Graphics_setBackgroundColor(g_sContext_p, GRAPHICS_COLOR_BLACK);
+    Graphics_setFont(g_sContext_p, &g_sFontCmss12);
+
+    InitFonts();
+
+    Graphics_clearDisplay(g_sContext_p);
+}
+
+// This function initializes the fonts we can use
+void InitFonts() {
+    Crystalfontz128x128_Init();
+    Crystalfontz128x128_SetOrientation(LCD_ORIENTATION_UP);
+}
+
+
+// The general initialization function
+void Initialize(Graphics_Context* g_sContext_p) {
+    WDT_A_hold(WDT_A_BASE);
+
+    InitGraphics(g_sContext_p);
+}
+
+void displayTitle(Graphics_Context* g_sContext, uint8_t menuIndex) {
+    Graphics_clearDisplay(g_sContext);
+    Graphics_drawString(g_sContext, (int8_t *)"Pixel Monarch", -1, 1, 5, true);
+    Graphics_drawString(g_sContext, (int8_t *)"Shane Morris", -1, 1, 20, true);
+    Graphics_drawString(g_sContext, (int8_t *)"Play Game", -1, 15, 40, true);
+    Graphics_drawString(g_sContext, (int8_t *)"Instructions", -1, 15, 53, true);
+    Graphics_drawString(g_sContext, (int8_t *)"High Scores", -1, 15, 66, true);
+    Graphics_drawString(g_sContext, (int8_t *)"BB1: Select item", -1, 1, 85, true);
+    Graphics_drawString(g_sContext, (int8_t *)"BB2: Move cursor down", -1, 1, 100, true);
+    int cursorY;
+    switch (menuIndex) {
+        case 0: cursorY = 40; break;
+        case 1: cursorY = 53; break;
+        case 2: cursorY = 66; break;
+        default: cursorY = 40; break;
+    }
+    Graphics_drawString(g_sContext, (int8_t *)"-", -1, 5, cursorY, true);
+}
+
+void instructionScreen(Graphics_Context* g_sContext) {
+    Graphics_clearDisplay(g_sContext);
+    Graphics_drawString(g_sContext, (int8_t *)"Game Instructions", -1, 20, -1, true);
+    Graphics_drawString(g_sContext, (int8_t *)"Balance People (PE)", -1, 5, 15, true);
+    Graphics_drawString(g_sContext, (int8_t *)"Treasury (TR), and", -1, 5, 27, true);
+    Graphics_drawString(g_sContext, (int8_t *)"territory (boxes)", -1, 5, 39, true);
+    Graphics_drawString(g_sContext, (int8_t *)"When a crisis hits,", -1, 5, 51, true);
+    Graphics_drawString(g_sContext, (int8_t *)"type a command:", -1, 5, 63, true);
+    Graphics_drawString(g_sContext, (int8_t *)"SP: Spend (uses TR)", -1, 5, 75, true);
+    Graphics_drawString(g_sContext, (int8_t *)"AP: Appeal (uses PE)", -1, 5, 87, true);
+    Graphics_drawString(g_sContext, (int8_t *)"IG: Ignore", -1, 5, 99, true);
+    Graphics_drawString(g_sContext, (int8_t *)"BB2: Go Back", -1, 5, 117, true);
+}
+
+void highScores(Graphics_Context* g_sContext) {
+    Graphics_clearDisplay(g_sContext);
+    Graphics_drawString(g_sContext, (int8_t *)"High Scores", -1, 35, 6, true);
+    Graphics_drawString(g_sContext, (int8_t *)"1. 4 year(s)", -1, 35, 30, true);
+    Graphics_drawString(g_sContext, (int8_t *)"2. 3 year(s)", -1, 35, 45, true);
+    Graphics_drawString(g_sContext, (int8_t *)"3. 2 year(s)", -1, 35, 60, true);
+    Graphics_drawString(g_sContext, (int8_t *)"4. 2 year(s)", -1, 35, 75, true);
+    Graphics_drawString(g_sContext, (int8_t *)"5. 2 year(s)", -1, 35, 90, true);
+    Graphics_drawString(g_sContext, (int8_t *)"BB2: Go Back", -1, 30, 113, true);
+}
+
+void fallenKingdom(Graphics_Context* g_sContext) {
+    Graphics_clearDisplay(g_sContext);
+    Graphics_drawString(g_sContext, (int8_t *)"Your Kingdom Has", -1, 18, 5, true);
+    Graphics_drawString(g_sContext, (int8_t *)"Fallen!", -1, 45, 18, true);
+    Graphics_setForegroundColor(g_sContext, GRAPHICS_COLOR_WHITE);
+    Graphics_drawString(g_sContext, (int8_t *)"You survived for:", -1, 22, 40, true);
+    Graphics_drawString(g_sContext, (int8_t *)"3 year(s)", -1, 35, 65, true);
+    Graphics_drawString(g_sContext, (int8_t *)"Press BB1 to restart", -1, 15, 90, true);
+}
+
+void ScreenManager_update(HAL* hal_p, Application* app_p) {
+    static uint8_t menuIndex = 0;
+    static enum {TITLE, INSTRUCTIONS, HIGHSCORES, GAME, FALLEN} screen = TITLE;
+    static bool initialized = false;
+    static int TR = 100;
+    static int PE = 50;
+    static int year = 1;
+
+    if (!initialized) {
+        displayTitle(&g_sContext, menuIndex);
+        initialized = true;
+    }
+    switch (screen) {
+    case TITLE:
+        if (Button_isTapped(&hal_p->boosterpackS2)) {
+            menuIndex = (menuIndex + 1) % 3;
+            displayTitle(&g_sContext, menuIndex);
+        }
+        if (Button_isTapped(&hal_p->boosterpackS1)) {
+            switch (menuIndex) {
+                case 0:
+                    playGame(&g_sContext, hal_p, &TR, &PE, &year);
+                    screen = GAME;
+                    break;
+                case 1:
+                    instructionScreen(&g_sContext);
+                    screen = INSTRUCTIONS;
+                    break;
+                case 2:
+                    highScores(&g_sContext);
+                    screen = HIGHSCORES;
+                    break;
+            }
+        }
+        break;
+    case INSTRUCTIONS:
+    case HIGHSCORES:
+        if (Button_isTapped(&hal_p->boosterpackS2)) {
+            displayTitle(&g_sContext, menuIndex);
+            screen = TITLE;
+        }
+        break;
+    case GAME:
+        if (Button_isTapped(&hal_p->boosterpackS2)) {
+            fallenKingdom(&g_sContext);
+            screen = FALLEN;
+        }
+        break;
+    case FALLEN:
+        if (Button_isTapped(&hal_p->boosterpackS1)) {
+            displayTitle(&g_sContext, menuIndex);
+            screen = TITLE;
+            break;
+        }
+    }
+}
+
+void gameScreen(Graphics_Context* g_sContext, int TR, int PE, int year) {
+    Graphics_Rectangle R;
+        R.xMin = 20; R.xMax = 45; R.yMin = 37; R.yMax = 62;
+    Graphics_Rectangle T;
+        T.xMin = 50; T.xMax = 75; T.yMin = 37; T.yMax = 62;
+    Graphics_Rectangle S;
+        S.xMin = 80; S.xMax = 105; S.yMin = 37; S.yMax = 62;
+    Graphics_Rectangle A;
+        A.xMin = 20; A.xMax = 45; A.yMin = 67; A.yMax = 92;
+    Graphics_Rectangle B;
+        B.xMin = 53; B.xMax = 72; B.yMin = 70; B.yMax = 89;
+    Graphics_Rectangle C;
+        C.xMin = 80; C.xMax = 105; C.yMin = 67; C.yMax = 92;
+    Graphics_Rectangle D;
+        D.xMin = 20; D.xMax = 45; D.yMin = 97; D.yMax = 122;
+    Graphics_Rectangle E;
+        E.xMin = 50; E.xMax = 75; E.yMin = 97; E.yMax = 122;
+    Graphics_Rectangle F;
+        F.xMin = 80; F.xMax = 105; F.yMin = 97; F.yMax = 122;
+
+    char peStr[16];
+    char trStr[16];
+    char yearStr[16];
+    sprintf(peStr, "PE: %d", PE);
+    sprintf(trStr, "TR: %d", TR);
+    sprintf(yearStr, "Year: %d", year);
+
+    Graphics_clearDisplay(g_sContext);
+    Graphics_drawString(g_sContext, (int8_t *)peStr, -1, 15, 5, true);
+    Graphics_drawString(g_sContext, (int8_t *)trStr, -1, 15, 18, true);
+    Graphics_drawString(g_sContext, (int8_t *)yearStr, -1, 70, 11, true);
+    Graphics_fillRectangle(g_sContext, &B);
+    Graphics_setForegroundColor(g_sContext, GRAPHICS_COLOR_GREEN);
+    Graphics_fillRectangle(g_sContext, &E);
+    Graphics_fillRectangle(g_sContext, &F);
+    Graphics_fillRectangle(g_sContext, &T);
+    Graphics_fillRectangle(g_sContext, &S);
+    Graphics_setForegroundColor(g_sContext, GRAPHICS_COLOR_RED);
+    Graphics_fillRectangle(g_sContext, &R);
+    Graphics_fillRectangle(g_sContext, &A);
+    Graphics_fillRectangle(g_sContext, &C);
+    Graphics_fillRectangle(g_sContext, &D);
+}
+
+void flood(HAL* hal_p) {
+    const char* floodMessage =
+        "\r\n"
+        "\r\n** The River Swells! **\r\n"
+        "Floods threaten to destroy the land.\r\n"
+        "Options: SP(-10 TR), AP (-10 PE), IG.\r\n"
+        "Ignoring (IG) will cause -5 TR and -5 PE.\r\n"
+        "What will you do? (SP, AP, or IG)\r\n"
+        "Enter command: ";
+    uint8_t i;
+    for (i = 0; i < strlen(floodMessage); i++) {
+        while (!UART_canSend(&hal_p->uart)) {
+            ;
+        }
+        UART_sendChar(&hal_p->uart, floodMessage[i]);
+    }
+}
+
+void famine(HAL* hal_p) {
+    const char* famineMessage =
+        "\r\n"
+        "\r\n** Famine Looms! **\r\n"
+        "A harsh winter threatens the kingdom.\r\n"
+        "Options: SP(-15 TR), AP (-15 PE), IG.\r\n"
+        "Ignoring (IG) will cause -10 TR and -10 PE.\r\n"
+        "What will you do? (SP, AP, or IG)\r\n"
+        "Enter command: ";
+    uint8_t i;
+    for (i = 0; i < strlen(famineMessage); i++) {
+        while (!UART_canSend(&hal_p->uart)) {
+            ;
+        }
+        UART_sendChar(&hal_p->uart, famineMessage[i]);
+    }
+}
+
+void calmPeriod(HAL* hal_p) {
+    const char* calmMessage =
+        "\r\n"
+        "\r\n** Your kingdom is thriving. **\r\n"
+        "Choose a region to rebuild (1-8).\r\n"
+        "Regions are numbered 1-3 (top, 4-5 (mid), 6-8 (bottom).\r\n"
+        "Format: SP[1-8] or AP[1-8], Example: SP2.\r\n"
+        "Options: SP[1-8] (-30 TR), AP[1-8] (-30 PE), IG.\r\n"
+        "Ignoring (IG) will cause +40 TR and +20 PE.\r\n"
+        "Enter command: ";
+    uint8_t i;
+    for (i = 0; i < strlen(calmMessage); i++) {
+        while (!UART_canSend(&hal_p->uart)) {
+            ;
+        }
+        UART_sendChar(&hal_p->uart, calmMessage[i]);
+    }
+}
+
+void raidersAtTheGate(HAL* hal_p) {
+    const char* raidersMessage =
+        "\r\n"
+        "\r\n** Raiders at the Gates! **\r\n"
+        "They are threatening region 3!.\r\n"
+        "Options: SP(-20 TR), AP (-15 PE), IG.\r\n"
+        "Ignoring (IG) will cause the region to fall.\r\n"
+        "If you defend the region, you will not lose it.\r\n"
+        "What will you do? (SP, AP, or IG)\r\n"
+        "Enter command: ";
+    uint8_t i;
+    for (i = 0; i < strlen(raidersMessage); i++) {
+        while (!UART_canSend(&hal_p->uart)) {
+            ;
+        }
+        UART_sendChar(&hal_p->uart, raidersMessage[i]);
+    }
+}
+
+void playGame(Graphics_Context* g_sContext,  HAL* hal_p, int* TR, int* PE, int* year) {
+    gameScreen(g_sContext, *TR, *PE, *year);
+    raidersAtTheGate(hal_p);
+
+}
